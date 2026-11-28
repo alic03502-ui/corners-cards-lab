@@ -50,7 +50,7 @@ def get_value(item, *keys, default=""):
 
 def show_json(title, data):
     st.subheader(title)
-    st.json(data, expanded=False)
+    st.json(data, expanded=True)
 
 
 st.title("⚽ Corners & Cards Lab")
