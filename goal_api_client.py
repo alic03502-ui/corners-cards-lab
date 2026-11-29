@@ -82,15 +82,17 @@ class GoalAPIClient:
     def get_live_fixtures(self):
         return self.get("/fixtures/live")
 
-    def get_results(self, start_date, end_date, limit=100):
-        return self.get(
-            "/results",
-            params={
-                "from": start_date,
-                "to": end_date,
-                "limit": min(limit, 500),
-            }
-        )
+    
+def get_results(self, start_date, end_date, limit=100, offset=0):
+    return self.get(
+        "/results",
+        params={
+            "from": start_date,
+            "to": end_date,
+            "limit": min(limit, 500),
+            "offset": offset,
+        }
+    )
 
     def get_fixture(self, fixture_id):
         return self.get(f"/fixtures/{fixture_id}")
