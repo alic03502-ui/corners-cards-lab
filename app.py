@@ -1,11 +1,19 @@
 
-import json
+import io
+import sqlite3
 from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
 
 from goal_api_client import GoalAPIClient, GoalAPIError
+from data_collector import (
+    connect_db,
+    collect_fixture,
+    database_summary,
+    is_collected,
+    DB_PATH
+)
 
 
 st.set_page_config(
@@ -14,10 +22,25 @@ st.set_page_config(
     layout="wide"
 )
 
+st.title("⚽ Corners & Cards Lab")
+st.caption("Unified football statistics and prediction research")
+
+
+# Secure API key
+try:
+    api_key = st.secrets["GOAL_API_KEY"]
+except Exception:
+    api_key = None
+
+if not api_key:
+    st.error("GOAL_API_KEY is missing from Streamlit Secrets.")
+    st.stop()
+
+client = GoalAPIClient(api_key)
+db = connect_db()
+
 
 def extract_items(payload):
-    """Extract a list from common API response structures."""
-
     if isinstance(payload, list):
         return payload
 
@@ -36,94 +59,41 @@ def extract_items(payload):
     return []
 
 
-def get_value(item, *keys, default=""):
-    if not isinstance(item, dict):
-        return default
-
-    for key in keys:
-        value = item.get(key)
-        if value is not None:
-            return value
-
-    return default
-
-
-def show_json(title, data):
-    st.subheader(title)
-    st.json(data, expanded=True)
-
-
-st.title("⚽ Corners & Cards Lab")
-st.caption("Unified football statistics and prediction research platform")
-
-st.info(
-    "Data collection and verification stage. "
-    "Predictions are disabled until historical data, "
-    "model training and out-of-sample validation are completed."
-)
-
-
-# API configuration
-api_key = None
-
-try:
-    api_key = st.secrets["GOAL_API_KEY"]
-except Exception:
-    pass
-
-
-if not api_key:
-    st.error(
-        "GOAL API key is not configured. "
-        "Add GOAL_API_KEY to Streamlit Cloud secrets."
-    )
-    st.stop()
-
-
-client = GoalAPIClient(api_key)
-
-
-# Sidebar
-st.sidebar.title("Project controls")
-st.sidebar.caption("GOAL API connection")
-
-if st.sidebar.button("Check API connection"):
-    try:
-        status = client.get("/public/status")
-        st.sidebar.success("API service responded.")
-        st.sidebar.json(status)
-    except GoalAPIError as error:
-        st.sidebar.error(str(error))
+def show_raw(title, payload):
+    with st.expander(title):
+        st.json(payload, expanded=True)
 
 
 tabs = st.tabs([
     "Live matches",
     "Historical results",
+    "Data collector",
+    "Database",
     "Coverage",
-    "Model roadmap"
+    "Model status"
 ])
 
 
-# TAB 1: LIVE MATCHES
+# --------------------------------------------------
+# LIVE MATCHES
+# --------------------------------------------------
+
 with tabs[0]:
 
     st.header("Live matches")
-    st.write(
-        "Retrieve currently live fixtures and inspect their "
-        "match statistics, cards and events."
-    )
 
-    if st.button("Refresh live matches", type="primary"):
+    if st.button("Refresh live matches"):
         try:
-            result = client.get_live_fixtures()
-            st.session_state["live_data"] = result
-            st.session_state["live_refresh_error"] = None
+            st.session_state["live_data"] = (
+                client.get_live_fixtures()
+            )
+            st.session_state.pop("live_error", None)
 
         except GoalAPIError as error:
-            st.session_state["live_refresh_error"] = str(error)
+            st.session_state["live_error"] = str(error)
 
-    if st.session_state.get("live_refresh_error"):
-        st.error(st.session_state["live_refresh_error"])
+    if st.session_state.get("live_error"):
+        st.error(st.session_state["live_error"])
 
     live_data = st.session_state.get("live_data")
 
@@ -131,134 +101,96 @@ with tabs[0]:
 
         fixtures = extract_items(live_data)
 
-        st.metric("Fixtures returned", len(fixtures))
+        st.metric("Live fixtures returned", len(fixtures))
 
         if fixtures:
             labels = []
 
             for index, fixture in enumerate(fixtures):
-                home = get_value(
-                    fixture,
-                    "homeTeamName",
-                    "homeTeam",
-                    "home",
-                    default="Home"
+                home = fixture.get(
+                    "homeTeamName", "Home"
                 )
-
-                away = get_value(
-                    fixture,
-                    "awayTeamName",
-                    "awayTeam",
-                    "away",
-                    default="Away"
+                away = fixture.get(
+                    "awayTeamName", "Away"
                 )
-
-                fixture_id = get_value(
-                    fixture,
-                    "id",
-                    "fixtureId",
-                    default=index
+                fixture_id = fixture.get(
+                    "id", fixture.get("fixtureId", index)
                 )
 
                 labels.append(
-                    f"{home} vs {away} | ID: {fixture_id}"
+                    f"{home} vs {away} | {fixture_id}"
                 )
 
-            selected_label = st.selectbox(
-                "Choose a live match",
-                labels
+            selected = st.selectbox(
+                "Select a match",
+                range(len(labels)),
+                format_func=lambda i: labels[i]
             )
 
-            selected_index = labels.index(selected_label)
-            selected_fixture = fixtures[selected_index]
-
-            fixture_id = get_value(
-                selected_fixture,
-                "id",
-                "fixtureId"
+            fixture = fixtures[selected]
+            fixture_id = fixture.get(
+                "id", fixture.get("fixtureId")
             )
 
-            st.subheader("Selected fixture")
-            show_json("Fixture information", selected_fixture)
+            st.json(fixture, expanded=True)
 
-            if fixture_id != "":
-                detail_columns = st.columns(3)
+            if fixture_id:
+                c1, c2, c3 = st.columns(3)
 
-                with detail_columns[0]:
-                    if st.button("Load match statistics"):
+                with c1:
+                    if st.button("Full statistics"):
                         try:
-                            full = client.get_statistics(
+                            result = client.get_statistics(
                                 fixture_id, "full"
                             )
-                            first_half = client.get_statistics(
+                            st.session_state["live_full"] = result
+                        except GoalAPIError as error:
+                            st.error(str(error))
+
+                with c2:
+                    if st.button("First-half statistics"):
+                        try:
+                            result = client.get_statistics(
                                 fixture_id, "1half"
                             )
-
-                            st.session_state["match_full_stats"] = full
-                            st.session_state["match_first_stats"] = first_half
-
+                            st.session_state["live_first"] = result
                         except GoalAPIError as error:
                             st.error(str(error))
 
-                with detail_columns[1]:
-                    if st.button("Load cards"):
+                with c3:
+                    if st.button("Cards"):
                         try:
-                            st.session_state["match_cards"] = (
-                                client.get_cards(fixture_id)
-                            )
+                            result = client.get_cards(fixture_id)
+                            st.session_state["live_cards"] = result
                         except GoalAPIError as error:
                             st.error(str(error))
 
-                with detail_columns[2]:
-                    if st.button("Load events"):
-                        try:
-                            st.session_state["match_events"] = (
-                                client.get_events(fixture_id)
-                            )
-                        except GoalAPIError as error:
-                            st.error(str(error))
-
-                if "match_full_stats" in st.session_state:
-                    show_json(
+                if "live_full" in st.session_state:
+                    show_raw(
                         "Full-match statistics",
-                        st.session_state["match_full_stats"]
+                        st.session_state["live_full"]
                     )
 
-                if "match_first_stats" in st.session_state:
-                    show_json(
+                if "live_first" in st.session_state:
+                    show_raw(
                         "First-half statistics",
-                        st.session_state["match_first_stats"]
+                        st.session_state["live_first"]
                     )
 
-                if "match_cards" in st.session_state:
-                    show_json(
+                if "live_cards" in st.session_state:
+                    show_raw(
                         "Cards",
-                        st.session_state["match_cards"]
+                        st.session_state["live_cards"]
                     )
 
-                if "match_events" in st.session_state:
-                    show_json(
-                        "Match events",
-                        st.session_state["match_events"]
-                    )
 
-        else:
-            st.warning(
-                "The API responded, but no fixtures were extracted. "
-                "Inspect the raw response below."
-            )
-            show_json("Raw API response", live_data)
+# --------------------------------------------------
+# HISTORICAL RESULTS
+# --------------------------------------------------
 
-
-# TAB 2: HISTORICAL RESULTS
 with tabs[1]:
 
     st.header("Historical results")
-
-    st.write(
-        "Retrieve completed match results for future model training "
-        "and historical analysis."
-    )
 
     col1, col2 = st.columns(2)
 
@@ -274,84 +206,326 @@ with tabs[1]:
             value=date.today()
         )
 
-    result_limit = st.selectbox(
-        "Maximum results",
+    limit = st.selectbox(
+        "Matches per request",
         [50, 100, 250, 500],
-        index=1
+        index=3
     )
 
-    if st.button("Load historical results", type="primary"):
+    offset = st.number_input(
+        "Starting offset",
+        min_value=0,
+        value=0,
+        step=100
+    )
+
+    if st.button("Load historical results"):
 
         if start_date > end_date:
-            st.error("Start date must be before end date.")
+            st.error("Invalid date range.")
 
         else:
             try:
-                historical = client.get_results(
+                result = client.get_results(
                     start_date.isoformat(),
                     end_date.isoformat(),
-                    result_limit
+                    int(limit),
+                    int(offset)
                 )
 
-                st.session_state["historical_data"] = historical
+                st.session_state["historical_data"] = result
 
             except GoalAPIError as error:
                 st.error(str(error))
 
-    historical_data = st.session_state.get("historical_data")
+    historical = st.session_state.get("historical_data")
 
-    if historical_data is not None:
+    if historical is not None:
+        results = extract_items(historical)
 
-        results = extract_items(historical_data)
-
-        st.metric("Results returned", len(results))
+        st.metric("Matches returned", len(results))
 
         if results:
             st.dataframe(
                 pd.json_normalize(results),
                 use_container_width=True
             )
+
+            csv_data = pd.json_normalize(results).to_csv(
+                index=False
+            ).encode("utf-8")
+
+            st.download_button(
+                "Download historical CSV",
+                csv_data,
+                "historical_results.csv",
+                "text/csv"
+            )
         else:
-            show_json("Raw historical response", historical_data)
+            show_raw("Raw historical response", historical)
 
 
-# TAB 3: COVERAGE
+# --------------------------------------------------
+# DATA COLLECTOR
+# --------------------------------------------------
+
 with tabs[2]:
 
-    st.header("Competition coverage")
+    st.header("Historical data collector")
 
     st.write(
-        "Check which leagues and countries are supported by GOAL API."
+        "Upload a GOAL API historical results CSV. "
+        "The collector will retrieve full statistics, "
+        "first-half statistics and card records by fixture ID."
     )
 
-    if st.button("Load API coverage"):
+    uploaded = st.file_uploader(
+        "Upload historical results CSV",
+        type=["csv"],
+        key="historical_csv"
+    )
+
+    if uploaded is not None:
 
         try:
-            coverage = client.get_coverage()
-            st.session_state["coverage_data"] = coverage
+            source_df = pd.read_csv(uploaded)
 
+            if "id" not in source_df.columns:
+                st.error(
+                    "The CSV does not contain the required 'id' column."
+                )
+
+            else:
+                st.success(
+                    f"Loaded {len(source_df)} rows from your CSV."
+                )
+
+                if "matchStatus" in source_df.columns:
+                    finished = source_df[
+                        source_df["matchStatus"]
+                        .astype(str)
+                        .str.upper()
+                        .eq("FINISHED")
+                    ].copy()
+                else:
+                    finished = source_df.iloc[0:0].copy()
+
+                st.metric(
+                    "Finished matches eligible for collection",
+                    len(finished)
+                )
+
+                st.caption(
+                    "Awarded, live, scheduled and other statuses "
+                    "are excluded from this training-data collection."
+                )
+
+                batch_size = st.selectbox(
+                    "Matches to collect per batch",
+                    [5, 10, 20, 25],
+                    index=1
+                )
+
+                if st.button(
+                    "Collect next batch",
+                    type="primary"
+                ):
+
+                    eligible = finished[
+                        finished["id"].notna()
+                    ]
+
+                    pending = []
+
+                    for _, row in eligible.iterrows():
+                        fixture = row.to_dict()
+                        fixture_id = str(fixture["id"])
+
+                        if not is_collected(db, fixture_id):
+                            pending.append(fixture)
+
+                    batch = pending[:int(batch_size)]
+
+                    if not batch:
+                        st.success(
+                            "No pending finished matches remain."
+                        )
+
+                    else:
+                        progress = st.progress(0)
+                        status_text = st.empty()
+
+                        completed_count = 0
+                        error_count = 0
+
+                        for index, fixture in enumerate(batch):
+
+                            home = fixture.get(
+                                "homeTeamName", "Home"
+                            )
+                            away = fixture.get(
+                                "awayTeamName", "Away"
+                            )
+
+                            status_text.write(
+                                f"Collecting {home} vs {away} "
+                                f"({index + 1}/{len(batch)})"
+                            )
+
+                            status, details = collect_fixture(
+                                db,
+                                client,
+                                fixture
+                            )
+
+                            if status == "complete":
+                                completed_count += 1
+                            else:
+                                error_count += 1
+
+                            progress.progress(
+                                (index + 1) / len(batch)
+                            )
+
+                        status_text.write("Batch finished.")
+
+                        st.success(
+                            f"Collected: {completed_count} | "
+                            f"Errors: {error_count}"
+                        )
+
+                        st.rerun()
+
+                st.caption(
+                    "Matches already collected successfully are skipped. "
+                    "Failed matches can be retried."
+                )
+
+        except Exception as error:
+            st.error(f"Could not read CSV: {error}")
+
+
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
+
+with tabs[3]:
+
+    st.header("Historical database")
+
+    summary = database_summary(db)
+
+    a, b, c = st.columns(3)
+
+    a.metric("Fixtures saved", summary["fixtures"])
+    b.metric("Successfully collected", summary["completed"])
+    c.metric("Collection errors", summary["errors"])
+
+    a, b = st.columns(2)
+
+    a.metric("Statistics rows", summary["statistics"])
+    b.metric("Card payloads", summary["card_records"])
+
+    st.subheader("Corner statistics coverage")
+
+    corner_rows = pd.read_sql_query(
+        """
+        SELECT period, COUNT(*) AS records
+        FROM statistics
+        WHERE LOWER(stat_type) = 'corners'
+        GROUP BY period
+        """,
+        db
+    )
+
+    if not corner_rows.empty:
+        st.dataframe(
+            corner_rows,
+            use_container_width=True
+        )
+    else:
+        st.info("No corner statistics collected yet.")
+
+    st.subheader("Statistics preview")
+
+    preview = pd.read_sql_query(
+        "SELECT * FROM statistics LIMIT 100",
+        db
+    )
+
+    if not preview.empty:
+        st.dataframe(
+            preview,
+            use_container_width=True
+        )
+
+    st.subheader("Card payload preview")
+
+    card_preview = pd.read_sql_query(
+        """
+        SELECT fixture_id, card_count
+        FROM card_payloads
+        LIMIT 100
+        """,
+        db
+    )
+
+    if not card_preview.empty:
+        st.dataframe(
+            card_preview,
+            use_container_width=True
+        )
+
+    db.commit()
+
+    with open(DB_PATH, "rb") as database_file:
+        database_bytes = database_file.read()
+
+    st.download_button(
+        "Download SQLite database backup",
+        database_bytes,
+        "corners_cards.db",
+        "application/octet-stream"
+    )
+
+
+# --------------------------------------------------
+# COVERAGE
+# --------------------------------------------------
+
+with tabs[4]:
+
+    st.header("GOAL API coverage")
+
+    if st.button("Load competition coverage"):
+        try:
+            st.session_state["coverage"] = client.get_coverage()
         except GoalAPIError as error:
             st.error(str(error))
 
-    coverage_data = st.session_state.get("coverage_data")
+    if "coverage" in st.session_state:
+        show_raw(
+            "Coverage response",
+            st.session_state["coverage"]
+        )
 
-    if coverage_data is not None:
-        show_json("Available coverage", coverage_data)
 
+# --------------------------------------------------
+# MODEL STATUS
+# --------------------------------------------------
 
-# TAB 4: MODEL ROADMAP
-with tabs[3]:
+with tabs[5]:
 
-    st.header("Unified prediction model")
+    st.header("Prediction model status")
 
-    st.write(
-        "The same prediction system will estimate all requested "
-        "corner and yellow-card markets."
+    st.warning(
+        "Predictions are not enabled yet. Historical outcomes "
+        "must be collected, validated and tested before training."
     )
 
-    st.subheader("Markets to support")
+    st.write("Planned markets:")
 
-    markets = [
+    for market in [
         "Full-match total corners",
         "Full-match home corners",
         "Full-match away corners",
@@ -364,46 +538,14 @@ with tabs[3]:
         "First-half total yellow cards",
         "First-half home yellow cards",
         "First-half away yellow cards",
-    ]
-
-    for market in markets:
+    ]:
         st.write("•", market)
 
-    st.subheader("Development stages")
-
-    stages = [
-        "GOAL API connection",
-        "Historical data collection",
-        "Data quality and coverage verification",
-        "Feature engineering",
-        "Unified model training",
-        "Chronological out-of-sample backtesting",
-        "Probability calibration",
-        "Live prediction engine",
-        "Monitoring and model updates",
-    ]
-
-    for index, stage in enumerate(stages, start=1):
-        st.write(f"{index}. {stage}")
-
-    st.warning(
-        "No predictions or betting recommendations are generated "
-        "in this initial version."
-    )
-
-
-# API rate-limit information
-with st.expander("API rate-limit information"):
-
-    st.json(client.rate_limit)
-
-    st.caption(
-        "Rate-limit values are populated after authenticated API requests."
+    st.info(
+        "Next: validate card event types, build target labels, "
+        "train models and perform chronological backtesting."
     )
 
 
 st.divider()
-
-st.caption(
-    "Corners & Cards Lab | Data verification build"
-)
+st.caption("Corners & Cards Lab | Historical collection build")
